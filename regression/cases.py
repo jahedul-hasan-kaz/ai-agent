@@ -421,3 +421,111 @@ def build(c: Customer) -> dict[str, list[dict]]:
                  ic("opt_out", explicit_decline_or_deferral=True), final=True),
         ],
     }
+
+
+# ---- extra scenarios and per-row variation (pool > 20, sampled per customer and agent) ---------------------------
+
+def extra(c: Customer) -> dict[str, list[dict]]:
+    """More scenarios per agent, so each customer gets a different draw of 20. Expected replies are left empty:
+    they are written later."""
+    e = lambda text, classifier, final=False: case(text, "", classifier, final)  # noqa: E731
+    return {
+        "general": [
+            e("good morning, is anyone there?", ic("low_signal")),
+            e("can you remind me what this is about?", ic("general")),
+            e("I'm busy at work, text me later", ic("not_interested_soft", explicit_decline_or_deferral=True)),
+            e("do you price match?", ic("general")),
+            e("what's the best number to reach sales?", ic("general")),
+            e("I moved out of state, does that matter?", ic("general")),
+            e("can I speak to a human please", ic("relay_request")),
+            e("do you have a service department?", ic("service")),
+            e("my wife wants to know if you're open sunday", ic("general")),
+            e("lol ok", ic("low_signal")),
+        ],
+        "inventory": [
+            e("do you have any certified pre-owned?", ic("inventory", active_buying_request=True)),
+            e(f"how many miles on the used {c.model_pick(1)}?", ic("inventory", active_buying_request=True)),
+            e("can you send me pictures", ic("inventory", active_buying_request=True)),
+            e("what's the cheapest car you have", ic("inventory", active_buying_request=True)),
+            e(f"do you have the {c.model_pick(3)} in a hybrid", ic("inventory", active_buying_request=True)),
+            e("any demo cars for sale?", ic("inventory", active_buying_request=True)),
+            e("do you have AWD options", ic("inventory", active_buying_request=True)),
+            e("I need something with 3rd row seating", ic("inventory", active_buying_request=True)),
+            e("do you take trade-ins when I buy?", ic("inventory", active_buying_request=True)),
+            e(f"what's the price on the newest {c.model_pick(0)}", ic("inventory", active_buying_request=True)),
+        ],
+        "scheduling": [
+            e("can I come today?", ic("scheduling", active_appraisal_scheduling=True)),
+            e("what's the earliest you can see me monday", ic("scheduling", active_appraisal_scheduling=True)),
+            e("is 9am saturday ok", ic("scheduling", active_appraisal_scheduling=True)),
+            e("can I do a virtual appraisal instead", ic("scheduling")),
+            e("how about this weekend", ic("scheduling", active_appraisal_scheduling=True)),
+            e("I'm free after 6 on weekdays", ic("scheduling", active_appraisal_scheduling=True)),
+            e("do I need an appointment or can I just walk in", ic("scheduling")),
+            e("can we do 3:15 on friday", ic("scheduling", active_appraisal_scheduling=True)),
+            e("what time is my appointment again?", ic("scheduling")),
+            e("can I bring two cars to get appraised", ic("scheduling", active_appraisal_scheduling=True)),
+        ],
+        "value_data_collection": [
+            e("what do you need from me to get a number?", ic("value_request")),
+            e("it's got new tires and brakes", ic("value_request")),
+            e("no accidents, one owner", ic("value_request")),
+            e(f"I bought it new in {c.year or 2020}", ic("value_request")),
+            e("the title is in my name", ic("value_request")),
+            e("can you just text me the offer", ic("value_request")),
+            e("what affects the value most?", ic("value_request")),
+            e("it's been sitting for a while and doesn't start", ic("value_request")),
+            e("do you buy cars that still have a loan on them?", ic("value_request")),
+            e("I'd rather sell it privately", ic("not_interested_soft", explicit_decline_or_deferral=True)),
+        ],
+        "service_trade_reply": [
+            e("oil light came on after the visit", ic("service_complaint", complaint_signals=True)),
+            e("they forgot to reset my maintenance light", ic("service")),
+            e("my car smells like something burning since the service", ic("service_complaint", complaint_signals=True)),
+            e("how long does an alignment take", ic("service")),
+            e("can I get my service records emailed", ic("service")),
+            e("the wait was way too long", ic("complaint", complaint_signals=True)),
+            e("do you have a shuttle service", ic("service")),
+            e("loved the free car wash", ic("low_signal")),
+            e("is there a recall on my car?", ic("service")),
+            e("do you service other brands?", ic("service")),
+        ],
+    }
+
+
+# What the customer sent before the latest text, when a row has a "Combine messages" input (n8n joins the
+# customer's texts since our last reply).
+_LEAD_INS = ["hey", "hello?", "quick question", "sorry one more thing", "hi there", "following up", "ok so",
+             "actually", "also", "wait"]
+
+
+def _synthetic_value(c: Customer) -> float:
+    """A plausible market value for a "Select Market Value" input when the vehicle has none on file."""
+    base = 52000 if (c.make or "").lower().startswith("lincoln") else 30000
+    return float(max(3000, round(base * 0.86 ** max(0, 2026 - (c.year or 2020)), -2)))
+
+
+def plan(c: Customer, per_agent: int = 20) -> dict[str, list[dict]]:
+    """`per_agent` distinct cases per agent for this customer, drawn from build() + extra(), each with its own mix
+    of inputs: Intent Classifier (or none), Select Market Value (or none), Combine messages (or none), tools on/off.
+    Deterministic per customer and agent, so a reseed gives the same rows."""
+    import random
+
+    base, more = build(c), extra(c)
+    out: dict[str, list[dict]] = {}
+    for agent in base:
+        pool = base[agent] + more.get(agent, [])
+        rng = random.Random(f"{c.lead_id}:{agent}")
+        picked = rng.sample(pool, min(per_agent, len(pool)))
+        assert len({p["input"] for p in picked}) == len(picked), "a case may not repeat within an agent and customer"
+        rows = []
+        for p in picked:
+            row = dict(p)
+            row["classifier"] = p["classifier"] if rng.random() < 0.6 else None
+            smv_share = 0.5 if agent == "value_data_collection" else 0.2
+            row["market_value"] = (c.value or _synthetic_value(c)) if rng.random() < smv_share else None
+            row["combined"] = f"{rng.choice(_LEAD_INS)}\n{p['input']}" if rng.random() < 0.35 else None
+            row["use_tools"] = rng.random() < 0.7
+            rows.append(row)
+        out[agent] = rows
+    return out

@@ -101,6 +101,7 @@ ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS thread_key text;
 ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS lead_id uuid;
 ALTER TABLE {TABLE} ALTER COLUMN expected_message DROP NOT NULL;
+ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS use_tools boolean;
 -- Supabase exposes public tables through PostgREST: with RLS on and no policy, only the service role / owner reads it.
 ALTER TABLE {TABLE} ENABLE ROW LEVEL SECURITY;
 """
@@ -210,10 +211,24 @@ async def _customer(conn, tenant_id: str, lead_id: str, thread_key: str, email: 
     )
 
 
-async def seed(reseed: bool, customers: int = 0, with_expected: bool = True) -> None:
+async def _opted_out(conn, tenant_id: str, lead_id: str, thread_key: str) -> bool:
+    from app.customer.store import phone_variants
+
+    row = await conn.fetchrow("SELECT status, lifecycle_stage::text AS stage, dnc, blocked FROM public.leads WHERE id = $1",
+                              UUID(lead_id))
+    dnc = await conn.fetchval("SELECT count(*) FROM public.dnc WHERE tenant_id = $1 AND phone = ANY($2::text[])",
+                              UUID(tenant_id), phone_variants(thread_key))
+    return bool(row and ("opted_out" in (row["status"], row["stage"]) or row["dnc"] or row["blocked"])) or bool(dnc)
+
+
+async def seed(reseed: bool, customers: int = 0, with_expected: bool = True, varied: bool = False) -> None:
     """One row per case per customer. A customer's rows are contiguous and their `final` cases come last, so a run
-    (ordered by id) never sends a customer's ordinary cases after one that may end their conversation."""
-    from regression.cases import CUSTOMERS, build
+    (ordered by id) never sends a customer's ordinary cases after one that may end their conversation.
+
+    varied: each agent gets 20 distinct cases drawn per customer from a larger pool (cases.plan), each row with its
+    own inputs - intent_classifier, select_market_value and combined_message filled or NULL, use_tools true/false.
+    Opted-out leads are skipped (every agent would answer <NOOP>) and the next customer takes their place."""
+    from regression.cases import CUSTOMERS, build, plan
 
     conn = await _connect()
     try:
@@ -226,21 +241,33 @@ async def seed(reseed: bool, customers: int = 0, with_expected: bool = True) -> 
             for r in await conn.fetch(f"SELECT lead_id, agent_name, input_message FROM {TABLE}")
         }
         rows = []
-        for tenant_id, lead_id, thread_key, email in (CUSTOMERS[:customers] if customers else CUSTOMERS):
+        chosen = []
+        for tenant_id, lead_id, thread_key, email in CUSTOMERS:
+            if customers and len(chosen) == customers:
+                break
+            if varied and await _opted_out(conn, tenant_id, lead_id, thread_key):
+                print(f"  skipped lead {lead_id} ({thread_key}): opted out / DNC")
+                continue
+            chosen.append((tenant_id, lead_id, thread_key, email))
+        for tenant_id, lead_id, thread_key, email in chosen:
             customer = await _customer(conn, tenant_id, lead_id, thread_key, email)
-            cases = [(agent, c) for agent, items in build(customer).items() for c in items]
+            source = plan(customer) if varied else build(customer)
+            cases = [(agent, c) for agent, items in source.items() for c in items]
             # Stable sort: final cases after the others, and a bare STOP (the database's sms_log opt-out trigger records
             # a DNC for it when stored) last of all.
             for agent, c in sorted(cases, key=lambda ac: (ac[1]["final"], ac[1]["input"].strip().upper() == "STOP")):
                 if (lead_id, agent, c["input"]) in existing:
                     continue
-                rows.append((agent, c["input"], c["expected"] if with_expected else None, json.dumps(c["classifier"]), UUID(tenant_id),
-                             UUID(lead_id), thread_key, email.lower()))
+                classifier = c.get("classifier")
+                rows.append((agent, c["input"], (c["expected"] or None) if with_expected else None,
+                             json.dumps(classifier) if classifier else None, UUID(tenant_id), UUID(lead_id), thread_key,
+                             email.lower(), c.get("market_value"), c.get("combined"), c.get("use_tools", True)))
             print(f"  {customer.dealer:<14} {customer.first or '?':<10} {customer.car:<24} value={customer.value} "
                   f"phone={'yes' if customer.phone else 'no'} {len(cases)} cases")
         await conn.executemany(
             f"INSERT INTO {TABLE} (agent_name, input_message, expected_message, intent_classifier, tenant_id, "
-            "lead_id, thread_key, email) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)",
+            "lead_id, thread_key, email, select_market_value, combined_message, use_tools) "
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)",
             rows,
         )
         print(f"inserted {len(rows)} rows ({len(existing)} already there)")
@@ -448,7 +475,7 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
         where.append(f"id = ANY(${len(params)}::bigint[])")
     rows = await conn.fetch(
         f"SELECT id, agent_name, input_message, expected_message, intent_classifier, tenant_id, lead_id, thread_key, "
-        f"email FROM {TABLE}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id",
+        f"email, select_market_value, combined_message, use_tools FROM {TABLE}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id",
         *params,
     )
     if not rows:
@@ -500,7 +527,15 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
                 nonlocal done
                 classifier = row["intent_classifier"]
                 classifier = json.loads(classifier) if isinstance(classifier, str) else classifier
+                # The row's own inputs: each of these n8n nodes is supplied only when the row has it (NULL: the gateway
+                # derives it or the prompt keeps its fallback).
                 node_data = {"Intent Classifier": classifier} if classifier else {}
+                if row["select_market_value"] is not None:
+                    node_data["Select Market Value"] = {"market_value": float(row["select_market_value"]),
+                                                        "source": "regression", "requires_updated_mileage": False}
+                if row["combined_message"]:
+                    node_data["Combine messages"] = {"combinedMessage": row["combined_message"]}
+                use_tools = row["use_tools"] is not False
                 # The endpoint stores into exactly one log (store needs exactly one thread key): a stored turn is an SMS
                 # turn (sms_log), so it goes without email_thread_key; an unstored one carries both keys.
                 store_row = store and row["id"] not in optout_ids
@@ -513,6 +548,7 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
                     **({"sms_thread_key": row["thread_key"]} if row["thread_key"] else {}),
                     **({"email_thread_key": row["email"]} if send_email else {}),
                     "store": store_row,
+                    "use_tools": use_tools,
                     "temperature": TEMPERATURE,
                     "top_p": TOP_P,
                     "top_k": TOP_K,
@@ -567,8 +603,9 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
                     "is_declined": outcome in _DECLINED_OUTCOMES,
                     "is_guard_protect": bool(guard),
                     "intent_classifier": json.dumps(classifier) if classifier else None,
-                    "select_market_value": _market_value(cap, node_data, agents_run),
-                    "combined_message": combined,
+                    # inputs: written back unchanged (they were set by seed)
+                    "select_market_value": row["select_market_value"],
+                    "combined_message": row["combined_message"],
                     "tables_used": tables,
                     "function_used": functions,
                     "latency": data.get("latency_ms", wall_ms) if ok else wall_ms,
@@ -618,6 +655,8 @@ def main() -> None:
     s.add_argument("--reseed", action="store_true", help="truncate the table first")
     s.add_argument("--customers", type=int, default=0, help="only the first N customers of cases.CUSTOMERS")
     s.add_argument("--no-expected", action="store_true", help="leave expected_message NULL")
+    s.add_argument("--varied", action="store_true",
+                   help="draw 20 distinct cases per agent per customer with varied inputs (see seed())")
     r = sub.add_parser("run", help="run rows through /v1/chat/completions and update them")
     r.add_argument("--agent", help="only this agent's rows")
     r.add_argument("--pending", action="store_true", help="only rows never run")
@@ -631,7 +670,7 @@ def main() -> None:
 
     _load_env(args.write_mode)
     if args.command == "seed":
-        asyncio.run(seed(args.reseed, args.customers, not args.no_expected))
+        asyncio.run(seed(args.reseed, args.customers, not args.no_expected, args.varied))
     else:
         asyncio.run(run(args.agent, args.pending, args.ids, args.concurrency, STORE and not args.no_store,
                         args.store_optout, not args.no_score))

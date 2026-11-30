@@ -1,0 +1,290 @@
+<title>Chat Completion Pipeline</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: a title block, then one tall flowchart, then a reference table of outcomes below it. */
+:root {
+  --bg: #faf9f7;
+  --surface: #ffffff;
+  --border: #e4e0da;
+  --fg: #211f1c;
+  --muted: #6b655c;
+  --accent: #2f6f5e;
+  --accent-soft: #e4efe9;
+  --font-display: 'Space Grotesk', 'Segoe UI', sans-serif;
+  --font-body: 'Inter', 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #171510;
+    --surface: #211f1a;
+    --border: #3a362e;
+    --fg: #f2efe9;
+    --muted: #a49d8f;
+    --accent: #6fcdb0;
+    --accent-soft: #1f332c;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #171510;
+  --surface: #211f1a;
+  --border: #3a362e;
+  --fg: #f2efe9;
+  --muted: #a49d8f;
+  --accent: #6fcdb0;
+  --accent-soft: #1f332c;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+main {
+  max-width: 920px;
+  margin: 0 auto;
+  padding-block: 2.5rem 4rem;
+}
+h1 {
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 4vw, 2.1rem);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 0 0 0.4rem;
+  text-wrap: balance;
+}
+.subtitle {
+  color: var(--muted);
+  font-size: 0.95rem;
+  margin: 0 0 2rem;
+  max-width: 62ch;
+}
+.endpoint {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 5px;
+  padding: 0.2rem 0.55rem;
+  margin-bottom: 1.5rem;
+}
+section { margin-top: 2.5rem; }
+h2 {
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0 0 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.diagram-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.25rem;
+  overflow-x: auto;
+}
+.diagram-card pre.mermaid { margin: 0; min-width: 640px; }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+th, td {
+  text-align: left;
+  padding: 0.55rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+td.outcome, td.flag {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.table-wrap { overflow-x: auto; }
+
+.notes {
+  display: grid;
+  gap: 0.6rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.notes li::marker { color: var(--accent); }
+code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--accent-soft);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  color: var(--fg);
+}
+</style>
+
+<main>
+  <h1>Chat Completion Pipeline</h1>
+  <div class="endpoint">POST /v1/chat/completions</div>
+  <p class="subtitle">
+    Every gate and guard added so far, in the order a request actually passes through them,
+    from <code>create_chat_completion</code> to the response or SSE stream.
+  </p>
+
+  <section>
+    <h2>Request flow</h2>
+    <div class="diagram-card">
+<pre class="mermaid">
+flowchart TD
+    A["POST /v1/chat/completions"] --> B{"stream?"}
+    B -- "true" --> S["service.stream(req)"]
+    B -- "false" --> C["service.complete(req)"]
+
+    C --> D["_opt_out_gate(req)"]
+    S --> D
+
+    D --> D1{"opt_out_gate on,<br/>SMS thread + tenant,<br/>lead + DB reachable?"}
+    D1 -- "no" --> E
+    D1 -- "yes" --> D2["load lead status, dnc,<br/>blocked, dnc table row"]
+
+    D2 --> D3{"already opted out<br/>/ DNC / blocked?"}
+    D3 -- "yes" --> R1["<NOOP>, no agent runs<br/>routing = silent_opted_out"]
+
+    D3 -- "no" --> D4["opt_out.detect(message)<br/>keyword rules"]
+    D4 --> D5{"looks like an<br/>opt-out request?"}
+    D5 -- "yes" --> D6["record_opt_out?"]
+    D6 -- "true + live" --> D7["process_opt_out() RPC<br/>dnc row, cadence stop,<br/>lead -> opted_out"]
+    D6 -- "false, or dry_run" --> D8["nothing written<br/>(dry run / switched off)"]
+    D7 --> R2
+    D8 --> R2["fixed confirmation reply<br/>routing = opted_out"]
+
+    D5 -- "no" --> E["fall through to normal pipeline"]
+
+    E --> F["_context(req): load tenant,<br/>lead, vehicle once"]
+    F --> G["_tooling(req): which tools<br/>this agent/model may call"]
+    G --> H["build_request(req): agent prompt<br/>+ addenda + runtime context<br/>+ customer records + history"]
+    H --> I["model call (gpt-oss, via<br/>ModelManager, empty_retries,<br/>reasoning floor on tools)"]
+
+    I --> J{"model wrote a tool<br/>call as plain text?"}
+    J -- "yes" --> J1["text_tool_calls(): recover it<br/>as a real call where possible"]
+    J1 --> K
+    J -- "no" --> K{"model called<br/>a real tool?"}
+
+    K -- "yes" --> L["run tool(s): Validate_Appointment,<br/>Search_Inventory, Escalate_To_Human,<br/>Suppress_Lead, Update_mileage, ..."]
+    L --> I
+
+    K -- "no" --> M["final reply text"]
+
+    M --> N{"reply == &lt;NOOP&gt;?"}
+    N -- "yes" --> N1["_route_noop(): closing? tool<br/>already resolved it? else re-run<br/>once on the agent the wording<br/>points to"]
+    N1 --> N2{"second agent<br/>also &lt;NOOP&gt;?"}
+    N2 -- "yes" --> N3["safe fallback text +<br/>Escalate_To_Human page<br/>routing = fallback / silent_confirmed"]
+    N2 -- "no" --> N4["second agent's real reply<br/>routing = rerouted"]
+
+    N -- "no" --> O{"Inventory/Scheduling answered<br/>a plain value question<br/>itself, no tool used?"}
+    O -- "yes" --> O1["re-run once on<br/>Value Data Collection<br/>routing = rerouted"]
+    O -- "no" --> P
+
+    N3 --> P
+    N4 --> P
+    O1 --> P
+
+    P["reply guard checks"] --> P1{"claims a hand-off<br/>('flagged it for the team')<br/>with no successful escalation?"}
+    P1 -- "yes, 1st time" --> P1a["ask the model again,<br/>told why"]
+    P1a --> P
+    P1 -- "yes, still" --> P1b["strip the claim"]
+    P1 -- "no" --> P2
+
+    P2{"claims a booking<br/>('scheduled for Friday 4pm')<br/>with no saved appointment?"}
+    P2 -- "yes, 1st time" --> P2a["ask the model again,<br/>told why"]
+    P2a --> P
+    P2 -- "yes, still" --> P2b["strip the claim, or honest<br/>fallback question"]
+    P2 -- "no" --> P3
+
+    P3{"customer said 'already<br/>declined' / 'stop texting me',<br/>but no Suppress_Lead ran?"}
+    P3 -- "yes" --> P3a["gateway calls Suppress_Lead<br/>itself (repeat_decline),<br/>swaps in the honest reply"]
+    P3a --> Q
+    P3 -- "no" --> Q
+
+    P1b --> Q
+    P2b --> Q
+    Q["final reply"] --> T["_store(req, reply): log inbound<br/>+ outbound to sms_log / email_log<br/>(skipped for &lt;NOOP&gt; / opt-out)"]
+    R1 --> T
+    R2 --> T
+
+    T --> U["ChatCompletionResponse<br/>or final SSE chunk<br/>(usage, tools_used, tool_calls,<br/>routing, stored)"]
+
+    I -. "model empty after<br/>all empty_retries" .-> V{"customer thread +<br/>reroute_noop on?"}
+    V -- "yes, page succeeds" --> V1["safe fallback text,<br/>team paged<br/>routing = empty_fallback"]
+    V -- "no" --> V2["empty_response error<br/>(502)"]
+    V1 --> T
+</pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Routing outcomes</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>routing.outcome</th><th>What happened</th><th>Customer sees</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="outcome">opted_out</td><td>Message matched the opt-out keyword rules</td><td>Fixed unsubscribe confirmation</td></tr>
+          <tr><td class="outcome">silent_opted_out</td><td>Lead was already opted out / DNC / blocked</td><td>Nothing</td></tr>
+          <tr><td class="outcome">silent_closing</td><td>&lt;NOOP&gt; on a closing message ("thanks, bye")</td><td>Nothing</td></tr>
+          <tr><td class="outcome">silent_suppressed</td><td>&lt;NOOP&gt;, but Suppress_Lead already resolved the turn</td><td>Nothing</td></tr>
+          <tr><td class="outcome">silent_escalated</td><td>&lt;NOOP&gt;, but Escalate_To_Human already resolved the turn</td><td>Nothing</td></tr>
+          <tr><td class="outcome">rerouted</td><td>First agent declined (&lt;NOOP&gt; or an off-lane answer); the right agent answered</td><td>The second agent's reply</td></tr>
+          <tr><td class="outcome">fallback</td><td>Both agents declined a real message</td><td>Safe fallback text; team paged</td></tr>
+          <tr><td class="outcome">silent_confirmed</td><td>General declined twice</td><td>Nothing; team paged</td></tr>
+          <tr><td class="outcome">empty_fallback</td><td>Model returned empty after every retry</td><td>Safe fallback text; team paged</td></tr>
+          <tr><td class="outcome">(none)</td><td>Normal turn, no gate or reroute involved</td><td>The model's reply</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Configurable switches</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Field</th><th>Default</th><th>Effect when off</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="flag">tools.write_mode</td><td>live / dry_run</td><td><code>dry_run</code>: every write (escalation, booking, suppression, opt-out) is simulated and reported, nothing touches the database</td></tr>
+          <tr><td class="flag">opt_out_gate</td><td>true</td><td>Skips the opt-out detector and the already-opted-out check entirely; all messages reach the agents</td></tr>
+          <tr><td class="flag">record_opt_out</td><td>true</td><td>Opt-out is still detected and answered the same way, but <code>process_opt_out</code> is not called and the message is not logged to sms_log</td></tr>
+          <tr><td class="flag">reroute_noop</td><td>true</td><td>A &lt;NOOP&gt; or empty reply is returned as-is / errors, instead of being re-routed or given a safe fallback</td></tr>
+          <tr><td class="flag">use_tools</td><td>true</td><td>Agent answers from its prompt only; no tool calls, no reply guard checks that depend on tool runs</td></tr>
+          <tr><td class="flag">empty_retries</td><td>3</td><td>How many times an empty model reply is retried before falling back / erroring</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Notes</h2>
+    <ul class="notes">
+      <li>The opt-out gate runs <strong>before</strong> any agent or model call — a confirmed opt-out or an already-opted-out lead never reaches gpt-oss.</li>
+      <li>The harmful-message / guard-model check (ShieldGemma) discussed separately is <strong>not</strong> in this diagram — it was reverted and is not yet implemented.</li>
+      <li><code>&lt;NOOP&gt;</code> re-routing, the booking/claim guards and the repeat-decline safety net only run when tools are offered for that agent.</li>
+      <li>Streaming follows the same gates; a reply that could still resolve to <code>&lt;NOOP&gt;</code> is held back from the client until the routing decision is made.</li>
+    </ul>
+  </section>
+</main>
