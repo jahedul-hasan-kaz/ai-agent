@@ -603,3 +603,68 @@ def test_sampling_params_flow_to_openai_compatible_body(client, providers):
     assert body["temperature"] == 0.2 and body["top_p"] == 0.5 and body["top_k"] == 20
 
     assert _post(client, model="llama", top_k=0).status_code == 422
+
+
+VERTEX_ENTRY = {"id": "gpt-oss:120b", "type": "opensource", "provider": "vertex", "protocol": "vertex",
+                "model": "openai/gpt-oss-120b-maas",
+                "vertex": {"project_id": "inride-qa", "region": "us-central1", "endpoint": "aiplatform.googleapis.com"}}
+
+
+def test_vertex_base_url_is_derived_from_project_and_region():
+    entry = ModelConfig.model_validate(VERTEX_ENTRY)
+    assert entry.base_url == (
+        "https://aiplatform.googleapis.com/v1/projects/inride-qa/locations/us-central1/endpoints/openapi"
+    )
+    with pytest.raises(ValueError, match="vertex"):
+        ModelConfig.model_validate({k: v for k, v in VERTEX_ENTRY.items() if k != "vertex"})
+
+
+def test_vertex_sends_google_token_on_the_wire(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from app.llm.model_manager import build_provider
+    from app.llm.vertex import GoogleTokenAuth, VertexProvider
+
+    async def fake_token(self):
+        return "google-token"
+
+    monkeypatch.setattr(GoogleTokenAuth, "token", fake_token)
+    seen = {}
+
+    def handler(http_request):
+        seen["url"] = str(http_request.url)
+        seen["auth"] = http_request.headers["Authorization"]
+        seen["body"] = json.loads(http_request.content)
+        return httpx.Response(200, json={
+            "id": "c", "object": "chat.completion", "created": 0, "model": "x",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+    provider = build_provider(ModelConfig.model_validate(VERTEX_ENTRY))
+    assert isinstance(provider, VertexProvider)
+    provider._client = provider._client.with_options(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), auth=provider._auth))
+    result = asyncio.run(provider.complete(LLMRequest(messages=[{"role": "user", "content": "hi"}])))
+
+    assert result.content == "ok"
+    assert seen["auth"] == "Bearer google-token"
+    assert seen["url"].endswith("/projects/inride-qa/locations/us-central1/endpoints/openapi/chat/completions")
+    assert seen["body"]["model"] == "openai/gpt-oss-120b-maas"
+
+
+def test_vertex_missing_credentials_fail_only_that_model(monkeypatch):
+    import asyncio
+
+    from app.llm.vertex import GoogleTokenAuth, VertexAuthError, VertexProvider
+
+    def no_credentials(self):
+        raise VertexAuthError("no application default credentials")
+
+    monkeypatch.setattr(GoogleTokenAuth, "_refresh", no_credentials)
+    provider = VertexProvider(ModelConfig.model_validate(VERTEX_ENTRY))
+    with pytest.raises(LLMError) as err:
+        asyncio.run(provider.complete(LLMRequest(messages=[{"role": "user", "content": "hi"}])))
+    assert err.value.code == "provider_auth_error" and err.value.retryable
+    assert "no application default credentials" in err.value.message

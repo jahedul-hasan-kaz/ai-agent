@@ -28,7 +28,26 @@ class ModelType(str, Enum):
 
 # Wire protocols the gateway speaks. "openai" covers every OpenAI-compatible
 # server (OpenAI, OpenRouter, Gemini, Groq, Ollama, vLLM, LM Studio, ...).
-Protocol = Literal["anthropic", "openai"]
+# "vertex" is OpenAI-compatible too, authenticated with Google OAuth instead of an api_key.
+Protocol = Literal["anthropic", "openai", "vertex"]
+
+
+class VertexConfig(BaseModel):
+    """Vertex AI model-as-a-service location. base_url is derived from it when not set."""
+
+    project_id: str = Field(..., min_length=1, description="GCP project, e.g. inride-qa.")
+    region: str = Field("us-central1", min_length=1)
+    endpoint: str = Field("aiplatform.googleapis.com", min_length=1, description="API host.")
+    credentials_file: Optional[str] = Field(
+        None, description="Service-account JSON path; unset = Application Default Credentials."
+    )
+
+    @property
+    def base_url(self) -> str:
+        return (
+            f"https://{self.endpoint}/v1/projects/{self.project_id}"
+            f"/locations/{self.region}/endpoints/openapi"
+        )
 
 
 class ModelConfig(BaseModel):
@@ -38,7 +57,10 @@ class ModelConfig(BaseModel):
     protocol: Protocol
     model: str = Field(..., min_length=1, description="Provider-native model name.")
     api_key: str = Field("", description="Leave empty for servers that need no key (e.g. local Ollama).")
-    base_url: str = Field(..., description="Provider endpoint, e.g. https://api.openai.com/v1. Always set explicitly.")
+    base_url: str = Field(
+        "", description="Provider endpoint, e.g. https://api.openai.com/v1. Required except for protocol vertex."
+    )
+    vertex: Optional[VertexConfig] = Field(None, description='Required when protocol is "vertex".')
     headers: dict[str, str] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(
         default_factory=dict,
@@ -69,6 +91,10 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_connection(self) -> "ModelConfig":
+        if self.protocol == "vertex":
+            if self.vertex is None:
+                raise ValueError(f"model '{self.id}': protocol vertex needs a `vertex` section with project_id")
+            self.base_url = self.base_url or self.vertex.base_url
         self.base_url = self.base_url.strip().rstrip("/")
         if not self.base_url.startswith(("http://", "https://")):
             raise ValueError(f"model '{self.id}': base_url must start with http:// or https://")

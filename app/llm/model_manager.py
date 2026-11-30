@@ -19,10 +19,11 @@ from app.llm.anthropic_provider import AnthropicProvider
 from app.llm.base import LLMError, LLMProvider, LLMRequest, LLMResult, StreamItem
 from app.llm.openai_compatible import OpenAICompatibleProvider
 from app.llm.settings import AgentConfig, ModelConfig, ModelType
+from app.llm.vertex import VertexProvider
 
 
 def build_provider(settings: ModelConfig) -> LLMProvider:
-    adapters = {"anthropic": AnthropicProvider, "openai": OpenAICompatibleProvider}
+    adapters = {"anthropic": AnthropicProvider, "openai": OpenAICompatibleProvider, "vertex": VertexProvider}
     return adapters[settings.protocol](settings)
 
 

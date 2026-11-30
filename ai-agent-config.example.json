@@ -46,6 +46,21 @@
       "model": "meta-llama/llama-3.3-70b-instruct",
       "api_key": "<OPENROUTER_API_KEY>",
       "base_url": "https://openrouter.ai/api/v1"
+    },
+    {
+      "id": "gpt-oss:120b",
+      "type": "opensource",
+      "provider": "vertex",
+      "protocol": "vertex",
+      "model": "openai/gpt-oss-120b-maas",
+      "vertex": {
+        "project_id": "inride-qa",
+        "region": "us-central1",
+        "endpoint": "aiplatform.googleapis.com"
+      },
+      "max_tokens": 2000,
+      "context_window": 131072,
+      "timeout": 120
     }
   ]
 }
