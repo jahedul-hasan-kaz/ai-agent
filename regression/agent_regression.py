@@ -340,13 +340,18 @@ _TABLE_RE = re.compile(r"\bpublic\.([a-z_][a-z0-9_]*)\b(?!\s*\()", re.I)
 _FUNCTION_RE = re.compile(r"\bpublic\.([a-z_][a-z0-9_]*)\s*\(", re.I)
 
 
+_INSERT_INTO_RE = re.compile(r"\binto\s+public\.([a-z_][a-z0-9_]*)\b", re.I)
+
+
 def _objects(sql: list[str]) -> tuple[list[str], list[str]]:
     tables: dict[str, None] = {}
     functions: dict[str, None] = {}
     for q in sql:
+        inserted = {name.lower() for name in _INSERT_INTO_RE.findall(q)}  # "INSERT INTO public.t (cols)" is a table
         for name in _FUNCTION_RE.findall(q):
-            functions[name.lower()] = None
-        for name in _TABLE_RE.findall(q):
+            if name.lower() not in inserted:
+                functions[name.lower()] = None
+        for name in [*_TABLE_RE.findall(q), *inserted]:
             tables[name.lower()] = None
     return [t for t in tables if t not in functions], list(functions)
 

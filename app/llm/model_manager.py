@@ -33,6 +33,7 @@ class Completion:
     model: ModelConfig  # the model that answered
     result: LLMResult
     fallback_used: bool
+    attempts: int = 1  # model calls it took, empty-reply retries and fallbacks included
 
 
 @dataclass
@@ -119,12 +120,14 @@ class ModelManager:
     ) -> Completion:
         chain = self.candidates(self.resolve(model_id, model_type))
         failures: list[tuple[str, LLMError]] = []
+        calls = 0
         for index, model in enumerate(chain):
             try:
                 for attempt in range(empty_retries + 1):
+                    calls += 1
                     result = await self._providers[model.id].complete(_with_defaults(request, model))
                     if result.content.strip() or result.tool_calls:
-                        return Completion(model=model, result=result, fallback_used=index > 0)
+                        return Completion(model=model, result=result, fallback_used=index > 0, attempts=calls)
                     _log_empty(model, result.finish_reason, attempt, empty_retries)
                 raise _empty(model, empty_retries)
             except LLMError as exc:

@@ -1,3 +1,7 @@
+from app.core.logging import setup_logging
+
+setup_logging()  # before anything logs: every line carries the request id (app/core/logging.py)
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request

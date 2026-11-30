@@ -327,6 +327,31 @@ Asks each configured server (each distinct `base_url`) which models it serves ri
 
 Returns the service status and the configured model ids.
 
+## Logs and latency
+
+Every log line carries the request's id (`app/core/logging.py`), and each chat completion ends with one timing
+summary (`app/core/timing.py`) that splits the total into the stages it went through, in order:
+
+```
+INFO | 7c1e2a | ... - timing req=7c1e2a total=45.21s agent=scheduling outcome=rerouted tool_calls=2
+  | gate 0.11s
+  | prompt scheduling 0.84s (db 0.21s, records 0.58s)
+  | tooling 0.00s
+  | model#1 scheduling gpt-oss:20b 30.12s input=26,104 output=712 tool_calls tools=1
+  | tool Validate_Appointment 0.00s ok
+  | model#2 scheduling gpt-oss:20b 12.40s input=26,411 output=150 stop tries=2
+  | store 0.15s
+  || gate 0.11s, prompt 0.84s, model 42.52s, tools 0.00s, store 0.15s, other 1.59s
+```
+
+- `model#N`: each model call, with the agent, the model that answered, input/output tokens, finish reason, `tries`
+  (empty-reply retries) and `fallback`; `tool …`: each tool run, `ok` or `FAILED`, `from text` when recovered.
+- `reroute a->b (<NOOP>)` / `(value question)` and `recheck` (a claim the model was asked to fix) mark the extra
+  rounds; the second agent's prompt and model calls follow them.
+- Streaming adds `stream=yes first_chunk=<s>` (time until the customer saw the first text).
+- Errors still get a summary (`error=<code>`); requests over 30 s log at WARNING with `[slow]`.
+- To follow one request: `grep 7c1e2a`.
+
 ## Code map
 
 | Path | Role |

@@ -249,6 +249,97 @@ def retry_note(runs: Iterable[Any], offered: Iterable[str]) -> str:
     )
 
 
+# ---- JSON in the final reply ---------------------------------------------------------------------------------
+# The customer only ever gets plain SMS text. gpt-oss sometimes answers with JSON instead: a reply wrapped in an object
+# ({"text": "...", "calls": [...]}), a tool call written out with tools off ({"type": "Escalate_To_Human", ...}), an
+# invented tool result ({"ok": true, "message": "I've forwarded..."}), an echo of a real one ({"statusCode": 200, ...})
+# or plain data ({"name": "...", "address": "..."}). `json_free` takes every JSON object out of the reply and keeps
+# the customer-facing text a reply wrapper carries; the caller asks again when no text is left (`plain_text_note`),
+# then falls back to NO_TEXT_FALLBACK, so a reply never fails and never contains JSON.
+
+_REPLY_TEXT_KEYS = ("text", "message", "reply", "response", "content", "answer", "sms", "sms_text", "body")
+
+
+def _reply_texts(value: Any) -> list[str]:
+    """Customer-facing text inside a JSON value the model wrote: a reply wrapper's text field. A tool result (echoed
+    or invented: ok / statusCode / error ...) carries none - its "message" is addressed to the model and often a claim
+    the gateway never backed - and neither does plain data."""
+    if isinstance(value, list):
+        return [t for item in value for t in _reply_texts(item)]
+    if not isinstance(value, dict) or _RESULT_KEYS & set(value):
+        return []
+    for key in _REPLY_TEXT_KEYS:
+        text = value.get(key)
+        if isinstance(text, str) and text.strip():
+            return [text.strip()]
+    return []
+
+
+def _is_json_object(value: Any) -> bool:
+    return isinstance(value, dict) and bool(value) or (
+        isinstance(value, list) and any(isinstance(v, dict) and v for v in value)
+    )
+
+
+def json_free(content: str) -> tuple[str, bool]:
+    """`content` without any JSON object (or list of objects) in it, plus the customer-facing text those objects
+    carried, and whether any JSON was found. Text around the JSON is kept, so "{...tool call...}\\nSorry about
+    that." gives "Sorry about that."; a bare object with no reply text gives ""."""
+    if "{" not in content:
+        return content, False
+    spans: list[tuple[int, int]] = []
+    texts: list[str] = []
+    i = 0
+    while (m := re.compile(r"[{\[]").search(content, i)) is not None:
+        start = m.start()
+        try:
+            value, end = _DECODER.raw_decode(content, start)
+        except ValueError:
+            i = start + 1
+            continue
+        if not _is_json_object(value):
+            i = end
+            continue
+        texts += _reply_texts(value)
+        fence = _FENCE_BEFORE.search(content, 0, start)
+        after = _FENCE_AFTER.match(content, end)
+        spans.append((fence.start() if fence else start, after.end() if fence and after else end))
+        i = end
+    if not spans:
+        return content, False
+    parts, last = [], 0
+    for start, end in spans:
+        parts.append(content[last:start])
+        last = end
+    parts.append(content[last:])
+    rest = "".join(parts)
+    rest = re.sub(r"```[a-zA-Z]*", "", rest)  # a fence left without its JSON
+    rest = re.sub(r"(?m)^[\s,\[\]]+$", "", rest)
+    rest = re.sub(r"^[\s,]+|[\s,]+$", "", rest)
+    rest = "\n".join(p for p in (rest, *texts) if p.strip())
+    rest = re.sub(r"[ \t]+\n", "\n", rest)
+    return re.sub(r"\n{3,}", "\n\n", rest).strip(), True
+
+
+NO_TEXT_FALLBACK = "Thanks for your message! Could you tell me a little more about what you need so I can help?"
+
+
+def plain_text_note(offered: Iterable[str]) -> str:
+    """Appended to the system prompt when the model is asked again after a reply with no text for the customer."""
+    if list(offered):
+        how = "To use a tool, call it through the tool-calling channel - never write a tool call into your reply."
+    else:
+        how = ("No tools are available in this conversation: do not call or write out any tool; answer from your "
+               "instructions and the customer's records.")
+    return (
+        "\n\n=== REPLY CHECK (gateway) ===\n"
+        "Your previous draft was not a text message to the customer: it was JSON, data, a tool call written as text, "
+        f"or empty. The customer only receives plain SMS text. {how} Write your reply to the customer's latest message "
+        "again following your instructions. Output only the message text: no JSON, no braces, no field names, no "
+        "tool names, no notes."
+    )
+
+
 # ---- unbacked booking claims ----------------------------------------------------------------------------------
 # "You're set for Friday at 4", "your appraisal is scheduled for…", "I've booked you…": true only after
 # Save_Appointment_Notes saved an appointment time this turn (it refuses a time Validate_Appointment did not confirm),

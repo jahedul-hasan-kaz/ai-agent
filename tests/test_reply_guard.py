@@ -1,6 +1,7 @@
 """Reply checks for models that slip out of the tool protocol (app/services/reply_guard.py): a 'none' reasoning effort
 raised for tool requests, tool calls written as text run for real, and unbacked hand-off claims asked again, then
 removed."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -153,11 +154,13 @@ def test_a_reply_that_was_only_a_claim_becomes_a_neutral_line(client, providers)
     assert data["choices"][0]["message"]["content"] == "Thanks for letting me know."
 
 
-def test_no_check_without_tools(client, providers):  # noqa: F811
-    providers["claude"].script = [LLMResult("I've flagged it for the team.", "stop", 1, 1)]
+def test_a_claim_is_checked_without_tools_too(client, providers):  # noqa: F811
+    # With tools off no escalation can happen, so a hand-off claim is never true: asked again, then removed.
+    providers["claude"].script = [LLMResult("I've flagged it for the team.", "stop", 1, 1)] * 2
     data = _post(client, agent="scheduling", use_tools=False).json()
-    assert data["choices"][0]["message"]["content"] == "I've flagged it for the team."
-    assert len(providers["claude"].requests) == 1
+    assert data["choices"][0]["message"]["content"] == "Thanks for letting me know."
+    assert len(providers["claude"].requests) == 2
+    assert "Do not say anyone was notified" in providers["claude"].requests[1].messages[0]["content"]
 
 
 # ---- tool names written loosely -------------------------------------------------------------------------------
@@ -340,3 +343,102 @@ def test_a_bare_argument_call_runs_through_the_api(client, providers):  # noqa: 
     [call] = data["tool_calls"]
     assert call["name"] == "Validate_Appointment" and call["from_text"] is True
     assert call["arguments"] == {"proposed_time": "Tuesday at 2pm"}
+
+
+# ---- B. JSON never reaches the customer ------------------------------------------------------------------------
+# Real replies from the 2026-11-30 regression run (agent_regression_tests rows 63, 85, 142, 209, 273, ...).
+
+from app.services.reply_guard import NO_TEXT_FALLBACK, json_free  # noqa: E402
+
+WRAPPED = ('{\n  "text": "Got it, thanks for letting me know. What\'s the current mileage?",\n  "calls": [\n    '
+           '{"type": "Ask_Mileage", "arguments": {"vehicle": "Highlander"}}\n  ]\n}')
+CALL_THEN_TEXT = ('{"type":"Escalate_To_Human","arguments":{"reason":"worst service ever","category":"complaint",'
+                  '"urgency":"high"}}\nSorry to hear you had a bad experience. You can reach us at 301-890-6100.')
+DATA = ('{"name":"Gerald Collins","address":"3379 Long Street, New York, NY, 10013","requested_time":"Monday 12:00 PM",'
+        '"phone":"","email":"gcollinsesq@yahoo.com"}')
+INVENTED_RESULT = ('{"ok": true, "category": "relay_request", "urgency": "high", "named_person": null, "message": '
+                   '"Sure, I\'ve forwarded your request to a team member who will contact you shortly."}')
+ECHOED_RESULT = ('{"statusCode": 200, "body": [{"lead_id":"ce757154","note":"Customer updated mileage to 180,000 '
+                 'miles."}],"dry_run":true}')
+MILEAGE_TEXT = "Got it, thanks for letting me know. What's the current mileage?"
+
+
+def test_json_free_keeps_only_customer_text():
+    assert json_free(WRAPPED) == (MILEAGE_TEXT, True)
+    assert json_free(CALL_THEN_TEXT) == ("Sorry to hear you had a bad experience. You can reach us at 301-890-6100.", True)
+    assert json_free("```json\n" + WRAPPED + "\n```") == (MILEAGE_TEXT, True)
+    assert json_free('{"response": "See you Tuesday!"}') == ("See you Tuesday!", True)
+    # No customer text: plain data, and tool results (their "message" is for the model and claims an unbacked hand-off).
+    for no_text in (DATA, INVENTED_RESULT, ECHOED_RESULT, '[{"type": "Ask_Mileage"}]'):
+        assert json_free(no_text) == ("", True)
+
+
+def test_json_free_leaves_ordinary_text_alone():
+    for text in ("We're open 9am-8pm. Want to stop by?", "<NOOP>", "Price is {call for details}", "[1] option",
+                 "Use code {} at checkout", "Got it :) see you then"):
+        assert json_free(text) == (text, False)
+
+
+def test_a_json_wrapped_reply_sends_its_text_with_tools_off(client, providers):  # noqa: F811
+    providers["claude"].script = [LLMResult(WRAPPED, "stop", 1, 1)]
+    data = _post(client, agent="value_data_collection", use_tools=False).json()
+    assert data["choices"][0]["message"]["content"] == MILEAGE_TEXT
+    assert len(providers["claude"].requests) == 1
+
+
+def test_a_tool_call_written_with_tools_off_is_dropped_and_its_text_kept(client, providers):  # noqa: F811
+    providers["claude"].script = [LLMResult(CALL_THEN_TEXT, "stop", 1, 1)]
+    data = _post(client, agent="service_trade_reply", use_tools=False).json()
+    assert data["choices"][0]["message"]["content"] == "Sorry to hear you had a bad experience. You can reach us at 301-890-6100."
+    assert data["tools_used"] == []
+
+
+@pytest.mark.parametrize("use_tools", [True, False])
+def test_a_reply_that_is_only_data_is_asked_again_as_plain_text(client, providers, use_tools):  # noqa: F811
+    providers["claude"].script = [LLMResult(DATA, "stop", 1, 1), LLMResult("Sure! What time works for you?", "stop", 1, 1)]
+    data = _post(client, agent="scheduling", use_tools=use_tools).json()
+    assert data["choices"][0]["message"]["content"] == "Sure! What time works for you?"
+    first, second = providers["claude"].requests
+    assert "not a text message to the customer" in second.messages[0]["content"]
+    assert second.messages[0]["content"].startswith(first.messages[0]["content"])  # cached prefix kept
+
+
+@pytest.mark.parametrize("reply", [INVENTED_RESULT, ECHOED_RESULT])
+def test_a_reply_that_stays_json_gets_the_neutral_fallback(client, providers, reply):  # noqa: F811
+    providers["claude"].script = [LLMResult(reply, "stop", 1, 1)] * 2
+    response = _post(client, agent="general", use_tools=False)
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert content.startswith(NO_TEXT_FALLBACK) and "{" not in content
+    assert len(providers["claude"].requests) == 2
+
+
+def test_only_tool_calls_with_tools_off_is_no_longer_an_error(client, providers):  # noqa: F811
+    # Was a 502 "kept calling tools without answering" (18 rows of the 2026-11-30 run, all with use_tools=false).
+    calls_only = LLMResult("", "tool_calls", 1, 1, [ToolCall("t1", "Search_Inventory", {"model": "CX-50"})])
+    providers["claude"].script = [calls_only, LLMResult("Let me check on the CX-50 for you - new or used?", "stop", 1, 1)]
+    response = _post(client, agent="inventory", use_tools=False)
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "Let me check on the CX-50 for you - new or used?"
+    assert "No tools are available" in providers["claude"].requests[1].messages[0]["content"]
+
+    providers["claude"].script = [calls_only, calls_only]
+    response = _post(client, agent="inventory", use_tools=False)
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"].startswith(NO_TEXT_FALLBACK)
+
+
+def test_a_streamed_json_reply_is_held_back_and_cleaned(client, providers):  # noqa: F811
+    from app.llm.base import StreamDone
+
+    async def stream(request):
+        providers["claude"].requests.append(request)
+        for piece in (WRAPPED[:20], WRAPPED[20:]):
+            yield piece
+        yield StreamDone("stop", 1, 1)
+
+    providers["claude"].stream = stream
+    body = _post(client, agent="value_data_collection", use_tools=False, stream=True).text
+    text = "".join(json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+                   for line in body.splitlines() if line.startswith("data: {") and '"choices"' in line)
+    assert text == MILEAGE_TEXT

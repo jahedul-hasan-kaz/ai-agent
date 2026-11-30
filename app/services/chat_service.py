@@ -24,14 +24,15 @@ from app.models.chat import (
     Usage,
 )
 from app.knowledge.base import knowledge_base_system
+from app.core import timing
 from app.services import noop_router, opt_out
 from app.services.agent_prompts import (
     AgentPrompt, CHARS_PER_TOKEN, addendum, estimate_tokens, get_agent, normalize, runtime_context,
 )
 from app.services.node_data import DATABASE_NODES
 from app.services.reply_guard import (
-    BOOKING_FALLBACK, booking_retry_note, retry_note, text_tool_calls, unbacked_booking, unevidenced_claim, without_booking_claims,
-    without_claims,
+    BOOKING_FALLBACK, NO_TEXT_FALLBACK, booking_retry_note, json_free, plain_text_note, retry_note, text_tool_calls,
+    unbacked_booking, unevidenced_claim, without_booking_claims, without_claims,
 )
 from app.tools.base import Tool, ToolContext
 from app.llm.base import ToolCall
@@ -150,7 +151,9 @@ class ChatService:
         # The prompt's n8n expressions get the database-backed nodes read here and the computed ones the caller
         # supplied (node_data); see app/services/node_data.py.
         ctx = ctx or await self._context(req)
-        nodes = {**(await self._database_nodes(agent, ctx)), **(req.node_data or {})}
+        with timing.span("db"):
+            db_nodes = await self._database_nodes(agent, ctx)
+        nodes = {**db_nodes, **(req.node_data or {})}
         if nodes:
             logger.info("prompt nodes: {}", ", ".join(sorted(nodes)))
         agent_text = agent.render(nodes)
@@ -163,7 +166,8 @@ class ChatService:
         turns = fit.turns
 
         if wants_customer:
-            system.append(await self._customer_context(req, turns, fit.history_tokens, agent.id))
+            with timing.span("records"):
+                system.append(await self._customer_context(req, turns, fit.history_tokens, agent.id))
         messages = [{"role": "system", "content": "\n\n".join(system)}] + turns
         prompt_tokens = sum(estimate_tokens(m["content"]) + _TOKENS_PER_MESSAGE for m in messages)
         logger.info(
@@ -295,6 +299,14 @@ class ChatService:
             "Thanks for letting me know."
         )
 
+    @staticmethod
+    async def _no_text_fallback(ctx: Optional[ToolContext]) -> str:
+        """Sent when the model gave no text for the customer even after being asked again (JSON only, or only tool
+        calls): a neutral line, with the dealership's number when it is known, instead of an error or raw JSON."""
+        tenant = await ctx.tenant() if ctx is not None and ctx.tenant_id is not None else None  # never raises
+        phone = (tenant or {}).get("main_phone")
+        return f"{NO_TEXT_FALLBACK} You can also reach our team at {phone}." if phone else NO_TEXT_FALLBACK
+
     async def _tooling(
         self, req: ChatCompletionRequest, ctx: Optional[ToolContext] = None
     ) -> tuple[Optional[ToolContext], dict[str, Tool]]:
@@ -319,20 +331,36 @@ class ChatService:
         """Ask the model; while it calls tools, run them and ask again with their results. After
         tools.max_iterations rounds of calls the model must answer (tool_choice=none)."""
         ctx = tooling[0] if tooling else await self._context(req)
-        request = await self.build_request(req, ctx)
-        ctx, tools = tooling or await self._tooling(req, ctx)
+        agent_id = normalize(req.agent)
+        with timing.span("prompt", agent=agent_id):
+            request = await self.build_request(req, ctx)
+        if tooling is None:
+            with timing.span("tooling"):
+                tooling = await self._tooling(req, ctx)
+        ctx, tools = tooling
         if tools:
             request = replace(request, tools=[spec(t) for t in tools.values()])
         answer: Optional[_Answer] = None
         runs: list[ToolRun] = []
         rounds = 0
         rechecked = False
+        reformatted = False  # asked once more because the reply had no text for the customer
         while True:
             final_round = bool(request.tools) and rounds >= self.tools.settings.max_iterations
             if final_round:
                 request = replace(request, tool_choice="none")
             try:
-                done = await self.manager.complete(request, req.model, req.model_type, req.empty_retries)
+                with timing.span(timing.next_model_label(), agent=agent_id, model=req.model) as info:
+                    try:
+                        done = await self.manager.complete(request, req.model, req.model_type, req.empty_retries)
+                    except LLMError as model_exc:
+                        info.update(detail=f"error {model_exc.code}")
+                        raise
+                    info.update(model=done.model.id, input=done.result.prompt_tokens,
+                                output=done.result.completion_tokens, finish=done.result.finish_reason or "",
+                                tools=len(done.result.tool_calls) or None,
+                                tries=done.attempts if done.attempts > 1 else None,
+                                detail="fallback" if done.fallback_used else None)
             except LLMError as exc:
                 if request.tools and not runs and _rejects_tools(exc):
                     # Some servers (and small local models) refuse `tools` outright: answer without them.
@@ -352,6 +380,16 @@ class ChatService:
                     else:
                         result = replace(result, content="", tool_calls=calls)
                         from_text = {c.id for c in calls}
+            final = not result.tool_calls or not tools or final_round
+            if final:
+                # The customer only gets plain text: take any JSON out of the final reply (tools on or off), keeping
+                # the text around it or the text a reply wrapper carried. See reply_guard.json_free.
+                cleaned, had_json = json_free(result.content)
+                if had_json:
+                    logger.warning("model {} replied with JSON; {}", done.model.id,
+                                   "kept its text" if cleaned else "no text left")
+                    timing.mark("json_reply", detail="text kept" if cleaned else "no text")
+                    result = replace(result, content=cleaned)
             answer = _Answer(
                 model=done.model,
                 result=result,
@@ -360,13 +398,28 @@ class ChatService:
                 completion_tokens=(answer.completion_tokens if answer else 0) + done.result.completion_tokens,
                 runs=runs,
             )
-            if not result.tool_calls or not tools or final_round:
-                claim = unevidenced_claim(result.content, runs) if tools else None
-                booking = unbacked_booking(result.content, runs) if tools else None
+            if final:
+                if not result.content.strip():
+                    # No text for the customer: only JSON, or only tool calls with tools off / no rounds left. Ask once
+                    # more for plain text, then fall back to a neutral line - never raw JSON, never a failed reply.
+                    if not reformatted:
+                        logger.warning("model {} gave no text reply; asking again for plain text", done.model.id)
+                        timing.mark("recheck", detail="no text reply")
+                        reformatted = True
+                        system = {**request.messages[0], "content": request.messages[0]["content"] + plain_text_note(tools)}
+                        request = replace(request, messages=[system, *request.messages[1:]])
+                        continue
+                    answer.result = replace(answer.result, content=await self._no_text_fallback(ctx), tool_calls=[])
+                    logger.warning("model {} still gave no text reply; sent the neutral fallback", done.model.id)
+                    break
+                # A hand-off or booking claim is checked with tools off too: without tools it can never be true.
+                claim = unevidenced_claim(result.content, runs)
+                booking = unbacked_booking(result.content, runs)
                 if (claim or booking) and not rechecked:
                     # Claims a hand-off no Escalate_To_Human call backs, or a booking no saved appointment backs:
                     # ask once more, told why.
                     logger.warning("reply claims {!r} without evidence; asking again", claim or booking)
+                    timing.mark("recheck", detail="hand-off claim" if claim else "booking claim")
                     rechecked = True
                     note = (retry_note(runs, tools) if claim else "") + (booking_retry_note(tools) if booking else "")
                     system = {**request.messages[0], "content": request.messages[0]["content"] + note}
@@ -386,7 +439,9 @@ class ChatService:
             })
             # In order, one at a time: a later call may depend on an earlier one (Validate, then Save).
             for call in result.tool_calls:
-                content, run = await self.tools.run(tools, call, ctx)
+                with timing.span(f"tool:{call.name}") as info:
+                    content, run = await self.tools.run(tools, call, ctx)
+                    info.update(ok=run.ok, detail="from text" if call.id in from_text else None)
                 if call.id in from_text:
                     run.from_text = True
                 runs.append(run)
@@ -524,6 +579,7 @@ class ChatService:
         if not noop_router.asks_for_value(message):
             return answer
         target = "value_data_collection"
+        timing.mark("reroute", detail=f"{origin}->{target} (value question)")
         logger.info("{} answered a value question: re-running on {}", origin, target)
         try:
             second = await self._answer(req.model_copy(update={"agent": target}))
@@ -599,6 +655,7 @@ class ChatService:
             return answer
 
         target = noop_router.reroute_target(message, origin)
+        timing.mark("reroute", detail=f"{origin}->{target} (<NOOP>)")
         logger.info("<NOOP> from {} on a substantive message: re-running on {}", origin, target)
         second = await self._answer(req.model_copy(update={"agent": target}))
         combined = _Answer(
@@ -678,12 +735,30 @@ class ChatService:
         return run
 
     async def complete(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
+        timeline, token = timing.start(agent=normalize(req.agent), stream=None)
+        try:
+            with logger.contextualize(req=timeline.request_id):
+                try:
+                    return await self._complete(req)
+                except LLMError as exc:
+                    timing.note(error=exc.code)
+                    raise
+                finally:
+                    _log_timeline(timeline)
+        finally:
+            timing.finish(token)
+
+    async def _complete(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
         started = time.perf_counter()
-        answer = await self._opt_out_gate(req) or await self._routed_answer(req)
+        with timing.span("gate"):
+            gated = await self._opt_out_gate(req)
+        answer = gated or await self._routed_answer(req)
         latency_ms = _elapsed_ms(started)
         usage = Usage.of(answer.prompt_tokens, answer.completion_tokens)
         reply = answer.result.content.strip()
-        stored = await self._store(req, reply)
+        timing.note(outcome=answer.routing.outcome if answer.routing else None, tool_calls=len(answer.runs) or None)
+        with timing.span("store") if req.store else _nothing():
+            stored = await self._store(req, reply)
         logger.info(
             "chat completion model={} tokens={} latency_ms={} tools_used={}",
             answer.model.id, usage.total_tokens, latency_ms, ",".join(answer.tools_used) or "none",
@@ -711,7 +786,21 @@ class ChatService:
     def stream(self, req: ChatCompletionRequest) -> AsyncIterator[str]:
         """Validate the model choice now, so a bad `model` is a plain 400 instead of a broken stream."""
         primary = self.manager.resolve(req.model, req.model_type)
-        return self._sse(req, primary)
+        return self._timed_sse(req, primary)
+
+    async def _timed_sse(self, req: ChatCompletionRequest, primary: ModelConfig) -> AsyncIterator[str]:
+        timeline, token = timing.start(agent=normalize(req.agent), stream="yes")
+        try:
+            with logger.contextualize(req=timeline.request_id):
+                try:
+                    async for event in self._sse(req, primary):
+                        if "first_chunk" not in timeline.info and '"content": "' in event and '"content": ""' not in event:
+                            timing.note(first_chunk=f"{timeline.elapsed():.2f}s")
+                        yield event
+                finally:
+                    _log_timeline(timeline)
+        finally:
+            timing.finish(token)
 
     async def _sse(self, req: ChatCompletionRequest, primary: ModelConfig) -> AsyncIterator[str]:
         """OpenAI-style `chat.completion.chunk` events, ending with `data: [DONE]`.
@@ -742,9 +831,11 @@ class ChatService:
 
         first, stream_ctx = True, None
         try:
-            tooling = await self._tooling(req, await self._context(req))
+            with timing.span("tooling"):
+                tooling = await self._tooling(req, await self._context(req))
             stream_ctx = tooling[0]
-            gated = await self._opt_out_gate(req, tooling[0])
+            with timing.span("gate"):
+                gated = await self._opt_out_gate(req, tooling[0])
             if gated or tooling[1]:
                 answer = gated or await self._routed_answer(req, tooling)
                 reply = answer.result.content.strip()
@@ -763,12 +854,25 @@ class ChatService:
                 yield _event(final)
             else:
                 parts = []
-                request = await self.build_request(req, tooling[0])
+                with timing.span("prompt", agent=normalize(req.agent)):
+                    request = await self.build_request(req, tooling[0])
+                stream_label, stream_started = timing.next_model_label(), time.perf_counter()
                 async for model, item in self.manager.stream(request, primary.id, empty_retries=req.empty_retries):
                     if isinstance(item, StreamDone):
+                        # The streamed model call, from request to last token (a re-route after <NOOP> adds its own).
+                        timing.record(stream_label, time.perf_counter() - stream_started, agent=normalize(req.agent),
+                                      model=model.id, input=item.prompt_tokens, output=item.completion_tokens,
+                                      finish=item.finish_reason or "", detail="streamed")
                         reply, routing, runs = "".join(parts).strip(), None, []
                         prompt_tokens, completion_tokens = item.prompt_tokens, item.completion_tokens
                         fallback_used = model.id != primary.id
+                        if first:
+                            # A reply held back because it started as JSON: send its text, or the neutral fallback.
+                            cleaned, had_json = json_free(reply)
+                            if had_json:
+                                logger.warning("model {} streamed a JSON reply; {}", model.id,
+                                               "kept its text" if cleaned else "sent the neutral fallback")
+                                reply = cleaned or await self._no_text_fallback(tooling[0])
                         if first and noop_router.is_noop(reply):
                             # Nothing was sent yet: handle the <NOOP> as a complete() reply would be.
                             answer = await self._route_noop(req, _Answer(
@@ -793,8 +897,8 @@ class ChatService:
                         yield _event(final)
                         continue
                     parts.append(item)
-                    if first and _could_be_noop("".join(parts)):
-                        continue  # hold back a reply that may still turn out to be <NOOP>
+                    if first and (_could_be_noop("".join(parts)) or _starts_like_json("".join(parts))):
+                        continue  # hold back a reply that may still turn out to be <NOOP>, or that is JSON
                     if first:
                         yield _event(chunk(model, {"role": "assistant", "content": ""}))
                         first = False
@@ -833,6 +937,22 @@ def _asks_to_stop_contact(message: str) -> bool:
     return bool(_STOP_CONTACT.search(message))
 
 
+def _log_timeline(timeline: "timing.Timeline") -> None:
+    """The request's latency breakdown, one entry per request (WARNING when slow)."""
+    slow = timeline.elapsed() >= timing.SLOW_REQUEST_S
+    (logger.warning if slow else logger.info)("{}{}", timeline.summary(), "  [slow]" if slow else "")
+
+
+class _nothing:
+    """A do-nothing context manager (for an optional timing span)."""
+
+    def __enter__(self):
+        return {}
+
+    def __exit__(self, *exc):
+        return False
+
+
 def _ran(runs: list[ToolRun], name: str, ok: Optional[bool] = None) -> bool:
     return any(r.name == name and (ok is None or r.ok == ok) for r in runs)
 
@@ -843,6 +963,12 @@ _NOOP_CHARS = set("<>[](){}/noop .!?\"'*`-\u2026")
 def _could_be_noop(text: str) -> bool:
     """A streamed reply so far could still become <NOOP> (or one of its spellings)."""
     return len(text.strip()) <= 12 and set(text.lower()) <= _NOOP_CHARS
+
+
+def _starts_like_json(text: str) -> bool:
+    """A streamed reply that opens like JSON ({, [ or a ``` fence): held back whole, so no JSON reaches the customer
+    (cleaned with reply_guard.json_free when the stream ends)."""
+    return text.lstrip()[:1] in ("{", "[", "`")
 
 
 def _rejects_tools(exc: LLMError) -> bool:
