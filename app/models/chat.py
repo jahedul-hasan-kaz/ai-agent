@@ -60,6 +60,12 @@ class ChatCompletionRequest(BaseModel):
         description="The customer's email address. With tenant_id, the email history and the customer's leads and "
         "vehicles are loaded into the prompt.",
     )
+    channel: Optional[Literal["sms", "email"]] = Field(
+        None,
+        description="How the reply is sent, which sets its format. sms: one flat plain line. email: a standard email "
+        "body (\"Hi <first name>,\", the message in paragraphs, \"Best regards,\" and the dealership's name). "
+        "Default: email when only email_thread_key is given, else sms. With `store`, it must match the thread key.",
+    )
     store: bool = Field(
         False,
         description="Save this exchange in the backend's message log: the latest user message (inbound, `received`) "
@@ -170,6 +176,8 @@ class ChatCompletionRequest(BaseModel):
             raise ValueError("tenant_id is required with sms_thread_key or email_thread_key")
         if self.store and bool(self.sms_thread_key) == bool(self.email_thread_key):
             raise ValueError("store needs exactly one of sms_thread_key or email_thread_key")
+        if self.store and self.channel and (self.channel == "email") != bool(self.email_thread_key):
+            raise ValueError(f"channel '{self.channel}' does not match the thread key being stored")
         return self
 
 
@@ -258,6 +266,7 @@ class ChatCompletionResponse(BaseModel):
     )
     tool_calls: list[ToolCallInfo] = Field(default_factory=list, description="Every tool call, with its arguments and outcome.")
     stored: Optional[StoredMessages] = None
+    channel: Literal["sms", "email"] = Field("sms", description="The channel the reply was formatted for.")
     routing: Optional[RoutingInfo] = Field(None, description="Set when the agent answered <NOOP>; see `reroute_noop`.")
 
 

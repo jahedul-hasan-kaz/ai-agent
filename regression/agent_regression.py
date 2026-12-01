@@ -102,6 +102,7 @@ ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS lead_id uuid;
 ALTER TABLE {TABLE} ALTER COLUMN expected_message DROP NOT NULL;
 ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS use_tools boolean;
+ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT 'sms';
 -- Supabase exposes public tables through PostgREST: with RLS on and no policy, only the service role / owner reads it.
 ALTER TABLE {TABLE} ENABLE ROW LEVEL SECURITY;
 """
@@ -261,13 +262,14 @@ async def seed(reseed: bool, customers: int = 0, with_expected: bool = True, var
                 classifier = c.get("classifier")
                 rows.append((agent, c["input"], (c["expected"] or None) if with_expected else None,
                              json.dumps(classifier) if classifier else None, UUID(tenant_id), UUID(lead_id), thread_key,
-                             email.lower(), c.get("market_value"), c.get("combined"), c.get("use_tools", True)))
+                             email.lower(), c.get("market_value"), c.get("combined"), c.get("use_tools", True),
+                             c.get("channel", "sms")))
             print(f"  {customer.dealer:<14} {customer.first or '?':<10} {customer.car:<24} value={customer.value} "
                   f"phone={'yes' if customer.phone else 'no'} {len(cases)} cases")
         await conn.executemany(
             f"INSERT INTO {TABLE} (agent_name, input_message, expected_message, intent_classifier, tenant_id, "
-            "lead_id, thread_key, email, select_market_value, combined_message, use_tools) "
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)",
+            "lead_id, thread_key, email, select_market_value, combined_message, use_tools, channel) "
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12)",
             rows,
         )
         print(f"inserted {len(rows)} rows ({len(existing)} already there)")
@@ -480,7 +482,7 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
         where.append(f"id = ANY(${len(params)}::bigint[])")
     rows = await conn.fetch(
         f"SELECT id, agent_name, input_message, expected_message, intent_classifier, tenant_id, lead_id, thread_key, "
-        f"email, select_market_value, combined_message, use_tools FROM {TABLE}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id",
+        f"email, select_market_value, combined_message, use_tools, channel FROM {TABLE}{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id",
         *params,
     )
     if not rows:
@@ -544,13 +546,18 @@ async def run(agent: Optional[str], pending: bool, ids: list[int], concurrency: 
                 # The endpoint stores into exactly one log (store needs exactly one thread key): a stored turn is an SMS
                 # turn (sms_log), so it goes without email_thread_key; an unstored one carries both keys.
                 store_row = store and row["id"] not in optout_ids
-                send_email = bool(row["email"]) and not (store_row and row["thread_key"])
+                channel = row["channel"] or "sms"
+                # An email row is an email turn: email thread only, stored in email_log. An SMS row sends the SMS
+                # thread (plus the email one when not storing, since store takes exactly one key).
+                send_sms = bool(row["thread_key"]) and channel == "sms"
+                send_email = bool(row["email"]) and (channel == "email" or not store_row)
                 body = {
                     "model": MODEL,
                     "agent": row["agent_name"],
                     "messages": [{"role": "user", "content": row["input_message"]}],
                     "tenant_id": str(row["tenant_id"]),
-                    **({"sms_thread_key": row["thread_key"]} if row["thread_key"] else {}),
+                    **({"sms_thread_key": row["thread_key"]} if send_sms else {}),
+                    "channel": channel,
                     **({"email_thread_key": row["email"]} if send_email else {}),
                     "store": store_row,
                     "use_tools": use_tools,

@@ -30,6 +30,7 @@ from app.services.agent_prompts import (
     AgentPrompt, CHARS_PER_TOKEN, addendum, estimate_tokens, get_agent, normalize, runtime_context,
 )
 from app.services.node_data import DATABASE_NODES
+from app.services.channel_format import EMAIL_NOTE, channel_of, format_reply
 from app.services.reply_guard import (
     BOOKING_FALLBACK, NO_TEXT_FALLBACK, booking_retry_note, json_free, plain_text_note, retry_note, text_tool_calls,
     unbacked_booking, unevidenced_claim, without_booking_claims, without_claims,
@@ -158,7 +159,10 @@ class ChatService:
             logger.info("prompt nodes: {}", ", ".join(sorted(nodes)))
         agent_text = agent.render(nodes)
         static = [agent_text, *filter(None, [addendum(agent.id)]), knowledge_base_system()]
-        system = [*static, runtime_context()] + [m.content for m in req.messages if m.role == "system"]
+        system = [*static, runtime_context()]
+        if channel_of(req.channel, req.sms_thread_key, req.email_thread_key) == "email":
+            system.append(EMAIL_NOTE)
+        system += [m.content for m in req.messages if m.role == "system"]
         all_turns = [{"role": m.role, "content": m.content} for m in req.messages if m.role != "system"]
         wants_customer = bool(req.tenant_id and (req.sms_thread_key or req.email_thread_key))
         customer_settings = self.customers.settings if self.customers else CustomerConfig()
@@ -298,6 +302,21 @@ class ChatService:
         return f"Thanks for letting me know. You can reach our team directly at {phone}." if phone else (
             "Thanks for letting me know."
         )
+
+    @staticmethod
+    async def _for_channel(req: ChatCompletionRequest, reply: str, ctx: Optional[ToolContext]) -> str:
+        """The reply in its channel's shape (app/services/channel_format.py): SMS flat, email a standard email body
+        greeting the customer by first name and signed with the dealership's name."""
+        channel = channel_of(req.channel, req.sms_thread_key, req.email_thread_key)
+        first_name = dealer = ""
+        if channel == "email" and ctx is not None and ctx.tenant_id is not None:
+            tenant = await ctx.tenant()  # never raises
+            dealer = str(tenant.get("email_from_name") or tenant.get("slug") or "")
+            try:
+                first_name = str((await ctx.lead()).get("first_name") or "")
+            except Exception:  # noqa: BLE001 - no lead: "Hi there,"
+                first_name = ""
+        return format_reply(reply, channel, first_name, dealer)
 
     @staticmethod
     async def _no_text_fallback(ctx: Optional[ToolContext]) -> str:
@@ -755,7 +774,7 @@ class ChatService:
         answer = gated or await self._routed_answer(req)
         latency_ms = _elapsed_ms(started)
         usage = Usage.of(answer.prompt_tokens, answer.completion_tokens)
-        reply = answer.result.content.strip()
+        reply = await self._for_channel(req, answer.result.content.strip(), answer.ctx)
         timing.note(outcome=answer.routing.outcome if answer.routing else None, tool_calls=len(answer.runs) or None)
         with timing.span("store") if req.store else _nothing():
             stored = await self._store(req, reply)
@@ -780,6 +799,7 @@ class ChatService:
             tools_used=answer.tools_used,
             tool_calls=answer.tool_calls,
             stored=stored,
+            channel=channel_of(req.channel, req.sms_thread_key, req.email_thread_key),
             routing=answer.routing_info,
         )
 
@@ -836,9 +856,12 @@ class ChatService:
             stream_ctx = tooling[0]
             with timing.span("gate"):
                 gated = await self._opt_out_gate(req, tooling[0])
-            if gated or tooling[1]:
+            email = channel_of(req.channel, req.sms_thread_key, req.email_thread_key) == "email"
+            if gated or tooling[1] or email:
+                # With tools (or for email, whose greeting and sign-off need the whole message) the reply is sent
+                # as one chunk.
                 answer = gated or await self._routed_answer(req, tooling)
-                reply = answer.result.content.strip()
+                reply = await self._for_channel(req, answer.result.content.strip(), answer.ctx or stream_ctx)
                 first = False
                 yield _event(chunk(answer.model, {"role": "assistant", "content": ""}))
                 yield _event(chunk(answer.model, {"content": reply}))
@@ -883,6 +906,7 @@ class ChatService:
                             prompt_tokens, completion_tokens = answer.prompt_tokens, answer.completion_tokens
                             fallback_used = answer.fallback_used
                         if first:
+                            reply = await self._for_channel(req, reply, tooling[0])
                             yield _event(chunk(model, {"role": "assistant", "content": ""}))
                             yield _event(chunk(model, {"content": reply}))
                         final = final_chunk(
@@ -909,7 +933,7 @@ class ChatService:
             if fallback is None:
                 yield _event(error_body(exc))
             else:
-                reply = fallback.result.content
+                reply = await self._for_channel(req, fallback.result.content, stream_ctx)
                 yield _event(chunk(fallback.model, {"role": "assistant", "content": ""}))
                 yield _event(chunk(fallback.model, {"content": reply}))
                 final = final_chunk(fallback.model, "stop", 0, 0, False, fallback.tools_used, fallback.tool_calls)

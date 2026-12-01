@@ -380,3 +380,18 @@ print(done.model.id, done.result.content)
 ```bash
 poetry run pytest
 ```
+
+## Channels: SMS and email
+
+The same agents, tools and reply checks answer both channels; only the reply's shape differs
+([app/services/channel_format.py](app/services/channel_format.py)). `channel` on the request picks it (`sms` | `email`);
+unset, it is `email` when only `email_thread_key` is given, else `sms`. The response reports `channel`.
+
+| | SMS | Email |
+|---|---|---|
+| Prompt | agent prompt as is | plus a `CHANNEL: EMAIL` note after the runtime context (the cached prefix is unchanged): short paragraphs, no greeting or sign-off |
+| Reply | one flat plain line: markdown, bullets and line breaks removed | `Hi <first name>,` / the message in paragraphs / `Best regards,` / the dealership (`tenants.email_from_name`, else `slug`); a greeting or sign-off the model wrote is dropped |
+| Streaming | token by token | the whole reply in one chunk (the sign-off needs the whole message) |
+| `store` | `sms_log` | `email_log` |
+
+`<NOOP>` is never formatted. With `store`, `channel` must match the stored thread key (else `422`).

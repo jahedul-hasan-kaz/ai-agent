@@ -526,6 +526,7 @@ def plan(c: Customer, per_agent: int = 20) -> dict[str, list[dict]]:
             row["market_value"] = (c.value or _synthetic_value(c)) if rng.random() < smv_share else None
             row["combined"] = f"{rng.choice(_LEAD_INS)}\n{p['input']}" if rng.random() < 0.35 else None
             row["use_tools"] = rng.random() < 0.7
+            row["channel"] = "email" if rng.random() < 0.3 else "sms"  # ~30% email turns (stored in email_log)
             rows.append(row)
         out[agent] = rows
     return out

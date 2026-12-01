@@ -61,7 +61,7 @@ LIMIT 1
 
 # n8n "Get tenant" / "Get tenant emails & phone". Named columns only: the table also holds encrypted provider keys.
 _TENANT_SQL = """
-SELECT id, slug, hours_of_operation, main_phone, address, city, state, zipcode FROM public.tenants WHERE id = $1
+SELECT id, slug, email_from_name, hours_of_operation, main_phone, address, city, state, zipcode FROM public.tenants WHERE id = $1
 """
 
 # The vehicle the conversation is about: the backend's own resolver first (it weighs what the customer just said),
