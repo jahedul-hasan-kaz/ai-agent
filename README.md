@@ -395,3 +395,30 @@ unset, it is `email` when only `email_thread_key` is given, else `sms`. The resp
 | `store` | `sms_log` | `email_log` |
 
 `<NOOP>` is never formatted. With `store`, `channel` must match the stored thread key (else `422`).
+
+## Model guard (`is_guard_apply`)
+
+A safety model reads the customer's message **after the opt-out gate and before any agent** ([app/guard](app/guard)),
+when the request sets `is_guard_apply: true` and names a `guard_model` (one of `guard_models` in `ai-agent-config`;
+`GET /v1/guard-models`, `/v1/playground/guard-models`). Without `guard_model` (or with an unknown one) it is a `400`.
+
+- **Input:** only the customer's own text since our last reply. No system prompt, no history, no tools.
+- **Models:** Llama Guard 3 (`unsafe\nS1,S10`, one call) and Granite Guardian (one yes/no call per criterion in
+  `guard.granite_criteria`, in parallel). `guard.reasoning_effort` (default `low`) goes to models that can reason;
+  Llama Guard is always called without it.
+- **Action by severity** ([app/guard/taxonomy.py](app/guard/taxonomy.py), overridable in `guard.severity`):
+
+| Severity | Categories (default) | What happens |
+|---|---|---|
+| critical | violent crimes, sex crimes, child exploitation, weapons, self-harm | lead opted out (`process_opt_out`, reason `guard:<category>(<severity>)`), row in `leads_block`, reply `<NOOP>` |
+| high | crime/fraud, hate, sexual content | same as critical |
+| medium | prompt injection, privacy/PII, defamation | row in `leads_block`, reply `<NOOP>`, lead not blocked |
+| low | specialized advice, IP, elections, profanity | same as medium |
+
+- **Writes:** `leads_block` ([migrations/2026-12-01_leads_block.sql](migrations/2026-12-01_leads_block.sql)) is
+  always written (it is the guard's log). The opt-out follows `tools.write_mode` and `record_opt_out`, like the gate.
+- **Graceful:** a guard model that errors, times out (`guard.timeout`) or answers something unreadable never fails
+  the reply: `guard.status = "error"` and the agents answer as usual (fail open). A failed write is logged; the reply
+  is still `<NOOP>`.
+- **Response:** `guard: {status, model, action, severity, categories, latency_ms, error, blocked, leads_block_id}`;
+  `routing.outcome` is `guard_blocked` or `guard_flagged`; `Model_Guard` (and `Guard_Block`) appear in `tool_calls`.

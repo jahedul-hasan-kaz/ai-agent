@@ -12,7 +12,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.deps import get_chat_service
-from app.api.v1.endpoints.chat import create_chat_completion, list_agents, list_models
+from app.api.v1.endpoints.chat import create_chat_completion, list_agents, list_guard_models, list_models
 from app.customer import playground
 from app.llm.base import LLMError
 from app.models.chat import ChatCompletionRequest
@@ -77,6 +77,12 @@ async def thread_history(
 @router.get("/models")
 async def playground_models(service: ChatService = Depends(get_chat_service)):
     return await list_models(service)
+
+
+@router.get("/guard-models")
+async def playground_guard_models(service: ChatService = Depends(get_chat_service)):
+    """The chat tester's guard model picker (shown when is_guard_apply is on): same list as /v1/guard-models."""
+    return await list_guard_models(service)
 
 
 @router.get("/agents")

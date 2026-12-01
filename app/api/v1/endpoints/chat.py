@@ -9,6 +9,8 @@ from app.models.chat import (
     ChatCompletionResponse,
     ModelInfo,
     ModelListResponse,
+    GuardModelInfo,
+    GuardModelListResponse,
     NodeInput,
     ServerModelsInfo,
     ServerModelsResponse,
@@ -66,6 +68,13 @@ async def list_agents():
             for a in agents().values()
         ]
     )
+
+
+@router.get("/guard-models", response_model=GuardModelListResponse)
+async def list_guard_models(service: ChatService = Depends(get_chat_service)):
+    """Guard models a request can name in guard_model (with is_guard_apply), from ai-agent-config guard_models."""
+    listing = service.guard.listing() if service.guard else []
+    return GuardModelListResponse(data=[GuardModelInfo(**m) for m in listing])
 
 
 @router.get("/models/remote", response_model=ServerModelsResponse)

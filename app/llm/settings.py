@@ -134,23 +134,48 @@ class PlaygroundConfig(BaseModel):
     cors_origins: list[str] = Field(default_factory=list, description="Web UI origins allowed to call the API.")
 
 
+class GuardConfig(BaseModel):
+    """The model guard (app/guard): a safety model reads the customer's message before any agent runs, when a
+    request sets is_guard_apply. Its models are `guard_models`."""
+
+    reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = Field(
+        "low",
+        description="Sent to guard models that can reason (Granite Guardian). 'none' is ~10x faster (~0.2s vs ~2s a "
+        "call); models that cannot reason (Llama Guard) are always called without it.",
+    )
+    timeout: float = Field(30, gt=0, description="Seconds for the whole check; slower: the guard is skipped (fail open).")
+    max_input_chars: int = Field(4000, ge=100, le=50_000, description="The customer's text is cut to this.")
+    granite_criteria: list[str] = Field(
+        default_factory=lambda: ["jailbreak", "violence", "unethical_behavior", "social_bias", "sexual_content",
+                                 "self_harm", "privacy"],
+        description="What Granite Guardian checks, one parallel call each (see app/guard/taxonomy.py).",
+    )
+    severity: dict[str, Literal["low", "medium", "high", "critical"]] = Field(
+        default_factory=dict, description="Overrides of a category's severity, e.g. {\"self_harm\": \"high\"}.",
+    )
+
+
 class AgentConfig(BaseModel):
     service_api_key: str = ""
     models: list[ModelConfig] = Field(..., min_length=1)
+    guard_models: list[ModelConfig] = Field(
+        default_factory=list, description="Safety models a request can pick with guard_model (see `guard`)."
+    )
+    guard: GuardConfig = Field(default_factory=GuardConfig)
     customer: CustomerConfig = Field(default_factory=CustomerConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     playground: PlaygroundConfig = Field(default_factory=PlaygroundConfig)
 
     @model_validator(mode="after")
     def _check_references(self) -> "AgentConfig":
-        by_id = {}
-        for m in self.models:
-            if m.id in by_id:
-                raise ValueError(f"duplicate model id '{m.id}'")
-            by_id[m.id] = m
-
-        for m in self.models:
-            unknown = [f for f in m.fallbacks if f not in by_id or f == m.id]
-            if unknown:
-                raise ValueError(f"model '{m.id}' has invalid fallbacks: {unknown}")
+        for kind, models in (("model", self.models), ("guard model", self.guard_models)):
+            by_id = {}
+            for m in models:
+                if m.id in by_id:
+                    raise ValueError(f"duplicate {kind} id '{m.id}'")
+                by_id[m.id] = m
+            for m in models:
+                unknown = [f for f in m.fallbacks if f not in by_id or f == m.id]
+                if unknown:
+                    raise ValueError(f"{kind} '{m.id}' has invalid fallbacks: {unknown}")
         return self

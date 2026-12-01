@@ -92,6 +92,17 @@ class ChatCompletionRequest(BaseModel):
         "nodes (the tenant, lead, vehicle, SMS history, ...) and the clock (Get Current Date/Time) are not accepted: "
         "the gateway reads or computes them itself. GET /v1/agents lists the nodes and fields each agent reads.",
     )
+    is_guard_apply: bool = Field(
+        False,
+        description="Run the model guard on the customer's message after the opt-out gate and before any agent "
+        "(app/guard): a guard model (guard_model) reads only the customer's text. Unsafe and critical/high: the lead "
+        "is opted out, logged to leads_block, the reply is <NOOP>. Unsafe and medium/low: logged to leads_block, the "
+        "reply is <NOOP>. Safe, or the guard model failed: the agents answer as usual. Needs guard_model.",
+    )
+    guard_model: Optional[str] = Field(
+        None, max_length=100,
+        description="Required with is_guard_apply: a guard model id from ai-agent-config guard_models (GET /v1/guard-models).",
+    )
     record_opt_out: bool = Field(
         True,
         description="Record opt-outs and DNCs in the database. false: an opt-out is still detected and answered the "
@@ -232,12 +243,47 @@ class Choice(BaseModel):
     finish_reason: Optional[str] = None
 
 
+class GuardCategory(BaseModel):
+    category: str
+    severity: str
+    label: str
+    source: str = Field(..., description="The guard model's own code or criterion, e.g. S1 or violence.")
+
+
+class GuardInfo(BaseModel):
+    """What the model guard decided (app/guard)."""
+
+    status: Literal["safe", "unsafe", "error"] = Field(..., description="error: the guard model failed; the message "
+                                                       "was let through (fail open).")
+    model: str
+    action: Literal["allow", "noop", "block"]
+    severity: Optional[str] = None
+    categories: list[GuardCategory] = Field(default_factory=list)
+    latency_ms: int = 0
+    error: Optional[str] = None
+    blocked: bool = Field(False, description="The lead was opted out (written; false in dry_run or record_opt_out=false).")
+    leads_block_id: Optional[int] = Field(None, description="The leads_block row written for this message.")
+
+
+class GuardModelInfo(BaseModel):
+    id: str
+    provider: str
+    model: str
+    kind: Optional[str] = Field(None, description="llama_guard or granite_guardian; null: not a guard model the gateway reads.")
+    supported: bool
+
+
+class GuardModelListResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[GuardModelInfo]
+
+
 class RoutingInfo(BaseModel):
     """What happened when the agent answered <NOOP> (see `reroute_noop`)."""
 
     outcome: Literal[
         "silent_closing", "silent_suppressed", "silent_escalated", "rerouted", "fallback", "silent_confirmed",
-        "opted_out", "silent_opted_out", "empty_fallback",
+        "opted_out", "silent_opted_out", "empty_fallback", "guard_blocked", "guard_flagged",
     ] = Field(
         ..., description="silent_closing: the customer only closed the conversation, nothing to send. silent_suppressed / "
         "silent_escalated: a tool already handled the turn. rerouted: another agent answered. fallback: that agent "
@@ -267,6 +313,7 @@ class ChatCompletionResponse(BaseModel):
     tool_calls: list[ToolCallInfo] = Field(default_factory=list, description="Every tool call, with its arguments and outcome.")
     stored: Optional[StoredMessages] = None
     channel: Literal["sms", "email"] = Field("sms", description="The channel the reply was formatted for.")
+    guard: Optional[GuardInfo] = Field(None, description="The model guard's verdict, when is_guard_apply was set.")
     routing: Optional[RoutingInfo] = Field(None, description="Set when the agent answered <NOOP>; see `reroute_noop`.")
 
 

@@ -30,6 +30,8 @@ from app.services.agent_prompts import (
     AgentPrompt, CHARS_PER_TOKEN, addendum, estimate_tokens, get_agent, normalize, runtime_context,
 )
 from app.services.node_data import DATABASE_NODES
+from app.guard import store as guard_store
+from app.guard.model_guard import GuardVerdict, ModelGuard
 from app.services.channel_format import EMAIL_NOTE, channel_of, format_reply
 from app.services.reply_guard import (
     BOOKING_FALLBACK, NO_TEXT_FALLBACK, booking_retry_note, json_free, plain_text_note, retry_note, text_tool_calls,
@@ -66,6 +68,7 @@ class _Answer:
     runs: list[ToolRun] = field(default_factory=list)
     ctx: Optional[ToolContext] = None  # the request's lookups, reused when a <NOOP> turn is handled
     routing: Optional[noop_router.Routing] = None
+    guard: Optional[dict] = None  # the model guard's verdict (GuardInfo), when the request set is_guard_apply
 
     @property
     def routing_info(self) -> Optional[RoutingInfo]:
@@ -104,10 +107,12 @@ class ChatService:
         manager: ModelManager,
         customers: Optional[CustomerStore] = None,
         tools: Optional[ToolRunner] = None,
+        guard: Optional[ModelGuard] = None,
     ) -> None:
         self.manager = manager
         self.customers = customers
         self.tools = tools
+        self.guard = guard
 
     async def _context(self, req: ChatCompletionRequest) -> Optional[ToolContext]:
         """The per-request lookups (tenant, lead, vehicle, ...) shared by the prompt and the tools, so each record is
@@ -542,6 +547,75 @@ class ChatService:
         return ToolRun("call_opt_out", "Opt_Out", "db", args, error is None, int((time.perf_counter() - started) * 1000),
                        error, False)
 
+    # ---- model guard (app/guard): after the opt-out gate, before any agent ------------------------------------
+
+    async def _model_guard(self, req: ChatCompletionRequest, ctx: Optional[ToolContext] = None
+                           ) -> tuple[Optional[_Answer], Optional[dict]]:
+        """With is_guard_apply: the guard model reads the customer's own text. Flagged: the turn ends here with <NOOP>
+        (critical/high also opt the lead out), logged to leads_block. Safe, or the guard model failed: (None, info)
+        and the agents answer as usual. A missing or unknown guard_model is a 400."""
+        if not req.is_guard_apply:
+            return None, None
+        if self.guard is None or not self.guard.models:
+            raise LLMError("is_guard_apply is set but no guard_models are configured in ai-agent-config.", 400,
+                           retryable=False, code="guard_not_configured")
+        self.guard.resolve(req.guard_model)  # 400 before any work
+        ctx = ctx or await self._context(req)
+        text = self._guard_text(req, ctx)
+        with timing.span("guard", model=req.guard_model) as info:
+            verdict = await self.guard.check(text, req.guard_model)
+            info.update(detail=f"{verdict.status} {verdict.reason if verdict.findings else ''}".strip())
+        guard_info = verdict.info()
+        if verdict.status != "unsafe":
+            return None, guard_info
+        return await self._guarded_answer(req, ctx, text, verdict, guard_info), guard_info
+
+    @staticmethod
+    def _guard_text(req: ChatCompletionRequest, ctx: Optional[ToolContext]) -> str:
+        """Only the customer's words: their messages since our last reply (n8n Combine messages)."""
+        if ctx is not None:
+            return ctx.combined_message
+        tail: list[str] = []
+        for m in reversed([m for m in req.messages if m.role != "system"]):
+            if m.role != "user":
+                break
+            tail.append(m.content)
+        return "\n".join(reversed(tail))
+
+    async def _guarded_answer(self, req: ChatCompletionRequest, ctx: Optional[ToolContext], text: str,
+                              verdict: GuardVerdict, guard_info: dict) -> _Answer:
+        lead = None
+        if ctx is not None and ctx.tenant_id is not None and (ctx.sms_thread_key or ctx.email_thread_key):
+            try:
+                lead = await ctx.lead()
+            except Exception:  # noqa: BLE001 - no lead: logged without one, nothing to block
+                lead = None
+        pool = ctx.pool if ctx is not None else None
+        runs: list[ToolRun] = []
+        blocked = False
+        if verdict.action == "block":
+            result = await guard_store.block_lead(pool, lead, verdict.reason, bool(ctx and ctx.live),
+                                                  getattr(req, "record_opt_out", True))
+            blocked = result.written
+            runs.append(ToolRun("call_guard_block", "Guard_Block", "db", {"reason": verdict.reason}, result.ok,
+                                result.latency_ms, result.error, not result.written))
+        row_id = await guard_store.log_block(
+            pool, tenant_id=req.tenant_id, lead_id=(lead or {}).get("id"), thread_key=req.sms_thread_key,
+            email=req.email_thread_key, model=verdict.model, input_message=text, output_message=noop_router.NOOP,
+            raw={**verdict.info(), "raw": verdict.raw}, reason=verdict.reason, severity=verdict.severity,
+            blocked=verdict.action == "block",
+        )
+        guard_info.update(blocked=blocked, leads_block_id=row_id)
+        runs.insert(0, ToolRun("call_model_guard", "Model_Guard", "guard",
+                               {"model": verdict.model, "severity": verdict.severity,
+                                "categories": [f.category for f in verdict.findings]},
+                               True, verdict.latency_ms, None, False))
+        outcome = "guard_blocked" if verdict.action == "block" else "guard_flagged"
+        logger.warning("model guard: {} lead={} {}", outcome, (lead or {}).get("id"), verdict.reason)
+        answer = self._fixed_answer(req, noop_router.NOOP, noop_router.Routing(outcome, normalize(req.agent)), runs, ctx)
+        answer.guard = guard_info
+        return answer
+
     def _fixed_answer(self, req: ChatCompletionRequest, text: str, routing: noop_router.Routing, runs: list[ToolRun],
                       ctx: Optional[ToolContext]) -> _Answer:
         """A reply the gateway decided without asking a model."""
@@ -771,7 +845,9 @@ class ChatService:
         started = time.perf_counter()
         with timing.span("gate"):
             gated = await self._opt_out_gate(req)
-        answer = gated or await self._routed_answer(req)
+        guarded, guard_info = (None, None) if gated else await self._model_guard(req)
+        answer = gated or guarded or await self._routed_answer(req)
+        answer.guard = answer.guard or guard_info
         latency_ms = _elapsed_ms(started)
         usage = Usage.of(answer.prompt_tokens, answer.completion_tokens)
         reply = await self._for_channel(req, answer.result.content.strip(), answer.ctx)
@@ -800,6 +876,7 @@ class ChatService:
             tool_calls=answer.tool_calls,
             stored=stored,
             channel=channel_of(req.channel, req.sms_thread_key, req.email_thread_key),
+            guard=answer.guard,
             routing=answer.routing_info,
         )
 
@@ -856,11 +933,13 @@ class ChatService:
             stream_ctx = tooling[0]
             with timing.span("gate"):
                 gated = await self._opt_out_gate(req, tooling[0])
+            guarded, guard_info = (None, None) if gated else await self._model_guard(req, tooling[0])
             email = channel_of(req.channel, req.sms_thread_key, req.email_thread_key) == "email"
-            if gated or tooling[1] or email:
+            if gated or guarded or tooling[1] or email:
                 # With tools (or for email, whose greeting and sign-off need the whole message) the reply is sent
                 # as one chunk.
-                answer = gated or await self._routed_answer(req, tooling)
+                answer = gated or guarded or await self._routed_answer(req, tooling)
+                answer.guard = answer.guard or guard_info
                 reply = await self._for_channel(req, answer.result.content.strip(), answer.ctx or stream_ctx)
                 first = False
                 yield _event(chunk(answer.model, {"role": "assistant", "content": ""}))
@@ -871,6 +950,8 @@ class ChatService:
                 )
                 if answer.routing:
                     final["routing"] = answer.routing_info.model_dump()
+                if answer.guard:
+                    final["guard"] = answer.guard
                 stored = await self._store(req, reply)
                 if stored:
                     final["stored"] = stored.model_dump()
@@ -915,6 +996,8 @@ class ChatService:
                         )
                         if routing:
                             final["routing"] = routing.model_dump()
+                        if guard_info:
+                            final["guard"] = guard_info
                         stored = await self._store(req, reply)
                         if stored:
                             final["stored"] = stored.model_dump()

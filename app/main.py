@@ -15,6 +15,7 @@ from app.api.v1.endpoints import playground
 from app.customer.store import CustomerStore
 from app.core.config import EnvEnum, config
 from app.llm.base import LLMError
+from app.guard.model_guard import ModelGuard, guard_kind
 from app.llm.model_manager import ModelManager
 from app.knowledge.base import entries, knowledge_base_system
 from app.services.agent_prompts import DEFAULT_AGENT, agents, estimate_tokens
@@ -45,12 +46,17 @@ async def lifespan(app: FastAPI):
                 len(entries()), estimate_tokens(knowledge_base_system()))
     customers = await _start_customers(agent_config)
     tools = await _start_tools(agent_config)
-    app.state.chat_service = ChatService(manager, customers, tools)
+    guard = ModelGuard(agent_config)
+    if agent_config.guard_models:
+        logger.info("Guard models: {} (reasoning_effort={})", ", ".join(
+            f"{m.id} ({guard_kind(m) or 'unsupported'})" for m in agent_config.guard_models), agent_config.guard.reasoning_effort)
+    app.state.chat_service = ChatService(manager, customers, tools, guard)
     app.state.cors_origins = agent_config.playground.cors_origins if agent_config.playground.enabled else []
 
     yield
 
     await manager.aclose()
+    await guard.aclose()
     if customers:
         await customers.aclose()
     if tools:

@@ -411,7 +411,7 @@ async def _judge(manager, agent: str, message: str, expected: str, output: str, 
 
 _GUARD_LOGS = ("reply claims a hand-off without an escalation", "claim removed", "wrote tool calls as text",
                "repeat decline without Suppress_Lead")
-_GUARD_OUTCOMES = {"opted_out", "silent_opted_out", "fallback", "silent_confirmed"}
+_GUARD_OUTCOMES = {"opted_out", "silent_opted_out", "fallback", "silent_confirmed", "guard_blocked", "guard_flagged"}
 _GUARD_CALL_IDS = {"call_repeat_decline", "call_noop_fallback", "call_opt_out"}
 _DECLINED_OUTCOMES = {"rerouted", "fallback", "silent_confirmed"}
 
